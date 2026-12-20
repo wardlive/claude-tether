@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+CLAUDE = Path.home() / ".local/bin/claude"
+CONFIG = Path.home() / ".config/claude-tether.json"
+
+# EOF on the SSH channel tears down only this temporary listener.
+REMOTE = r"""
+set -eu
+workdir=$(mktemp -d /tmp/claude-nl.XXXXXXXX)
+config="$workdir/config.json"
+cleanup() {
+    if [ -n "${xray_pid:-}" ]; then
+        kill "$xray_pid" 2>/dev/null || :
+        wait "$xray_pid" 2>/dev/null || :
+    fi
+    rm -f "$config"
+    rmdir "$workdir"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+IFS= read -r line
+printf '%s\n' "$line" > "$config"
+xray run -format json -config "$config" </dev/null &
+xray_pid=$!
+IFS= read -r hold || :
+"""
+
+
+def load_config():
+    # {"name": "NL01", "server_ip": "203.0.113.7", "ssh_host": "my-node"}
+    try:
+        config = json.loads(CONFIG.read_text())
+        config = {key: str(config[key]) for key in ("name", "server_ip", "ssh_host")}
+        ipaddress.IPv4Address(config["server_ip"])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError(f"Нужен {CONFIG} с полями name, server_ip (IPv4) и ssh_host: {error}") from None
+    if config["ssh_host"].startswith("-"):
+        raise RuntimeError("ssh_host не может начинаться с «-».")
+    return config
+
+
+def uplink_interface():
+    routes = subprocess.run(
+        ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+        check=True, capture_output=True, text=True,
+    )
+    for line in routes.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[0] == "default":
+            interface = fields[3]
+            if interface.startswith("en") and interface[2:].isdigit():
+                return interface
+    raise RuntimeError("Не найдено IPv4-подключение через Wi‑Fi, Ethernet или USB.")
+
+
+def start_proxy(local_port, remote_port, password, log, interface, config):
+    xray = {
+        "log": {"loglevel": "warning"},
+        "dns": {"servers": ["localhost"], "queryStrategy": "UseIPv4"},
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": remote_port, "protocol": "http",
+            "settings": {"accounts": [{"user": "claude", "pass": password}]},
+        }],
+        "outbounds": [{
+            "protocol": "freedom", "sendThrough": config["server_ip"],
+            "settings": {"finalRules": [{"action": "block", "ip": ["::/0"]}]},
+            "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
+        }],
+    }
+    command = [
+        "/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+        "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ForwardAgent=no",
+        "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=2",
+        # Darwin netcat binds the SSH transport to the physical uplink, so a local VPN client cannot reroute it.
+        "-o", f"ProxyCommand=/usr/bin/nc -4 -b {interface} %h %p",
+        # Only the key ssh_config names for this host, never the ssh-agent: a launch must not depend on an
+        # unlocked agent key.
+        "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", config["ssh_host"],
+        "sudo -n docker exec -i --user 65534:65534 remnanode sh -c " + shlex.quote(REMOTE),
+    ]
+    proxy = subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True,
+    )
+    try:
+        proxy.stdin.write((json.dumps(xray, separators=(",", ":")) + "\n").encode())
+        proxy.stdin.flush()
+    except OSError:
+        stop_proxy(proxy)
+        raise
+    return proxy
+
+
+def stop_proxy(proxy):
+    try:
+        proxy.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        proxy.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proxy.terminate()
+        try:
+            proxy.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proxy.kill()
+            proxy.wait()
+
+
+def check_ip(proxy, port, password, config):
+    deadline = time.monotonic() + 12
+    while proxy.poll() is None and time.monotonic() < deadline:
+        probe = subprocess.run(
+            ["/usr/bin/curl", "-q", "--noproxy", "", "--proxy",
+             f"http://127.0.0.1:{port}", "--connect-timeout", "2",
+             "--max-time", "4", "-fsS", "--config", "-", "https://api64.ipify.org"],
+            input=f'proxy-user = "claude:{password}"\n', text=True, capture_output=True,
+        )
+        if probe.returncode == 0:
+            if probe.stdout.strip() == config["server_ip"]:
+                return
+            raise RuntimeError("У прокси другой внешний IP.")
+        time.sleep(0.3)
+    raise RuntimeError(
+        f"Не удалось подтвердить выход через {config['name']}. Проверьте SSH-доступ к {config['ssh_host']}."
+    )
+
+
+def main():
+    args = sys.argv[1:]
+    check_only = args == ["--check"]
+    if not check_only and not CLAUDE.is_file():
+        raise RuntimeError(f"Не найден Claude Code в {CLAUDE}.")
+    config = load_config()
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        local_port = reservation.getsockname()[1]
+    remote_port = 34000 + secrets.randbelow(15000)
+    password = secrets.token_urlsafe(24)
+    interface = uplink_interface()
+    with tempfile.TemporaryFile() as log:
+        proxy = start_proxy(local_port, remote_port, password, log, interface, config)
+        try:
+            try:
+                check_ip(proxy, local_port, password, config)
+            except RuntimeError:
+                # The ssh/xray log is the only place that says why (host key, sudo, busy port); it holds no
+                # long-lived secrets: the proxy password dies with this run.
+                log.seek(0)
+                tail = log.read()[-1500:].decode(errors="replace").strip()
+                if tail:
+                    print(tail, file=sys.stderr)
+                raise
+            print(f"Прокси {config['name']} проверен. Канал через {interface}, внешний IPv4 {config['server_ip']}.",
+                  flush=True)
+            if check_only:
+                return 0
+            env = {
+                k: v for k, v in os.environ.items()
+                if k.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+            }
+            endpoint = f"http://claude:{password}@127.0.0.1:{local_port}"
+            no_proxy = "localhost,127.0.0.1,::1"
+            env.update(
+                HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint, NO_PROXY=no_proxy,
+                # curl reads only lowercase http_proxy for http:// URLs (uppercase is ignored on purpose),
+                # so without these a plain http:// request from a Bash tool goes around the tunnel.
+                http_proxy=endpoint, https_proxy=endpoint, no_proxy=no_proxy,
+                CLAUDE_CODE_PROXY_RESOLVES_HOSTS="1",
+                # Git asks a proxy without the password first and waits for a refusal; this proxy drops the
+                # connection instead ("Proxy CONNECT aborted"). Basic sends the password at once.
+                GIT_HTTP_PROXY_AUTHMETHOD="basic",
+            )
+            forwarded = (signal.SIGTERM, signal.SIGHUP)
+            previous = {s: signal.getsignal(s) for s in (signal.SIGINT, *forwarded)}
+            # Let Claude handle Ctrl-C while its session owns the terminal.
+            signal.signal(signal.SIGINT, lambda *_: None)
+            try:
+                child = subprocess.Popen([str(CLAUDE), *args], env=env)
+                # TERM/HUP sent to the wrapper alone would kill it and leave Claude running with a dead
+                # tunnel; pass them on and keep waiting, so the tunnel goes down only after Claude exits.
+                for s in forwarded:
+                    signal.signal(s, lambda signum, _: child.send_signal(signum))
+                return child.wait()
+            finally:
+                for s, handler in previous.items():
+                    signal.signal(s, handler)
+        finally:
+            stop_proxy(proxy)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"{Path(sys.argv[0]).name}: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
