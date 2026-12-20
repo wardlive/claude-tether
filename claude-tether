@@ -185,6 +185,9 @@ def main():
                 # Git asks a proxy without the password first and waits for a refusal; this proxy drops the
                 # connection instead ("Proxy CONNECT aborted"). Basic sends the password at once.
                 GIT_HTTP_PROXY_AUTHMETHOD="basic",
+                # Node's fetch and https ignore the proxy variables unless told otherwise, and would go around
+                # the tunnel.
+                NODE_USE_ENV_PROXY="1",
             )
             forwarded = (signal.SIGTERM, signal.SIGHUP)
             previous = {s: signal.getsignal(s) for s in (signal.SIGINT, *forwarded)}

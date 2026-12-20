@@ -69,8 +69,9 @@ The exit IP is checked through `api64.ipify.org`. Messages are in Russian.
 ## Limits
 
 Only programs that honour `HTTP_PROXY`/`HTTPS_PROXY` go through the tunnel:
-Claude itself, and curl, git or Python run from its Bash tool. Raw connections
-such as `ssh`, `nc` or `ping`, and Node's built-in `fetch`, go out directly from
+Claude itself, and curl, git, Python, Bun or Node run from its Bash tool (Node
+needs `NODE_USE_ENV_PROXY=1`, which claude-tether sets; older Node versions
+ignore it). Raw connections such as `ssh`, `nc` or `ping` go out directly from
 your Mac. The script routes traffic; it doesn't sandbox anything.
 
 ## License
