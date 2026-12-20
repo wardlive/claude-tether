@@ -39,14 +39,21 @@ folder inside the container. Closing the channel kills xray and deletes it.
 ## Install
 
 ```sh
+brew install wardlive/tap/claude-tether
+```
+
+Or from source:
+
+```sh
 git clone https://github.com/wardlive/claude-tether
 ln -s "$PWD/claude-tether/claude-tether" ~/.local/bin/claude-tether
 ```
 
-`~/.config/claude-tether.json`:
+Then describe your node in `~/.config/claude-tether.json` (`203.0.113.7` is a
+documentation address, put your server's IPv4 there):
 
 ```json
-{"name": "NL01", "server_ip": "203.0.113.7", "ssh_host": "my-node"}
+{"name": "DE01", "server_ip": "203.0.113.7", "ssh_host": "my-node"}
 ```
 
 ## Use
@@ -62,9 +69,9 @@ The exit IP is checked through `api64.ipify.org`. Messages are in Russian.
 ## Limits
 
 Only programs that honour `HTTP_PROXY`/`HTTPS_PROXY` go through the tunnel:
-Claude itself, and curl or git run from its Bash tool. Raw connections such as
-`ssh`, `nc` or `ping` started from Bash go out directly from your Mac. The
-script routes traffic; it doesn't sandbox anything.
+Claude itself, and curl, git or Python run from its Bash tool. Raw connections
+such as `ssh`, `nc` or `ping`, and Node's built-in `fetch`, go out directly from
+your Mac. The script routes traffic; it doesn't sandbox anything.
 
 ## License
 

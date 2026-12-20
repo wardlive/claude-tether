@@ -40,7 +40,7 @@ IFS= read -r hold || :
 
 
 def load_config():
-    # {"name": "NL01", "server_ip": "203.0.113.7", "ssh_host": "my-node"}
+    # {"name": "DE01", "server_ip": "203.0.113.7", "ssh_host": "my-node"}
     try:
         config = json.loads(CONFIG.read_text())
         config = {key: str(config[key]) for key in ("name", "server_ip", "ssh_host")}
